@@ -22,6 +22,7 @@ ENV/
 .streamlit/secrets.toml
 
 # ChromaDB / local vector database
+.skillsetu_chroma/
 chroma_db/
 .chroma/
 *.sqlite
@@ -32,6 +33,10 @@ data/cache/
 data/tmp/
 tmp/
 temp/
+
+# Debug screenshots
+myscheme_*.png
+tests/myscheme_*.png
 
 # Logs
 *.log
@@ -55,6 +60,3 @@ htmlcov/
 build/
 dist/
 *.egg-info/
-
-# Local test artifacts
-.pytest_cache/
