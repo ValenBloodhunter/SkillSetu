@@ -1,9 +1,19 @@
+"""
+SkillSetu - ChromaDB + Sentence Transformers Scheme Retrieval (RAG)
+
+Indexes live myScheme documents and performs source-grounded semantic
+retrieval. Gracefully handles missing optional dependencies and scopes
+queries to prevent stale cross-session scheme bleed.
+"""
+
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Optional
 
+logger = logging.getLogger(__name__)
 
 CHROMA_PATH = Path(".skillsetu_chroma")
 COLLECTION_NAME = "myscheme_schemes"
@@ -16,43 +26,29 @@ _collection = None
 def _clean_text(value: Any) -> str:
     if value is None:
         return ""
-
     return " ".join(str(value).split()).strip()
 
 
 def _get_embedding_model():
     global _embedding_model
-
     if _embedding_model is None:
         from sentence_transformers import SentenceTransformer
 
-        _embedding_model = SentenceTransformer(
-            "sentence-transformers/all-MiniLM-L6-v2"
-        )
-
+        _embedding_model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
     return _embedding_model
 
 
 def _get_collection():
-    global _chroma_client
-    global _collection
-
+    global _chroma_client, _collection
     if _collection is None:
         import chromadb
 
         CHROMA_PATH.mkdir(parents=True, exist_ok=True)
-
-        _chroma_client = chromadb.PersistentClient(
-            path=str(CHROMA_PATH)
-        )
-
+        _chroma_client = chromadb.PersistentClient(path=str(CHROMA_PATH))
         _collection = _chroma_client.get_or_create_collection(
             name=COLLECTION_NAME,
-            metadata={
-                "description": "SkillSetu live myScheme RAG index"
-            },
+            metadata={"description": "SkillSetu live myScheme RAG index"},
         )
-
     return _collection
 
 
@@ -64,15 +60,11 @@ def _scheme_to_text(scheme: dict[str, Any]) -> str:
         ("Benefits", scheme.get("benefits")),
         ("Application", scheme.get("application_info")),
     ]
-
     parts = []
-
     for label, value in fields:
-        value = _clean_text(value)
-
-        if value:
-            parts.append(f"{label}: {value}")
-
+        cleaned = _clean_text(value)
+        if cleaned:
+            parts.append(f"{label}: {cleaned}")
     return "\n".join(parts)
 
 
@@ -82,50 +74,32 @@ def _chunk_text(
     overlap: int = 120,
 ) -> list[str]:
     text = _clean_text(text)
-
     if not text:
         return []
-
     if len(text) <= chunk_size:
         return [text]
 
-    chunks = []
+    chunks: list[str] = []
     start = 0
-
     while start < len(text):
         end = min(start + chunk_size, len(text))
         chunk = text[start:end].strip()
-
         if chunk:
             chunks.append(chunk)
-
         if end >= len(text):
             break
-
         start = max(end - overlap, start + 1)
-
     return chunks
 
 
-def _make_id(
-    scheme: dict[str, Any],
-    chunk_index: int,
-) -> str:
-    raw = (
-        f"{scheme.get('url', '')}|"
-        f"{scheme.get('scheme_name', '')}|"
-        f"{chunk_index}"
-    )
-
+def _make_id(scheme: dict[str, Any], chunk_index: int) -> str:
+    raw = f"{scheme.get('url', '')}|{scheme.get('scheme_name', '')}|{chunk_index}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def index_schemes(
-    schemes: list[dict[str, Any]],
-) -> int:
+def index_schemes(schemes: list[dict[str, Any]]) -> int:
     """
     Add normalized live scheme documents to ChromaDB.
-
     Returns number of indexed chunks.
     """
     if not schemes:
@@ -134,37 +108,23 @@ def index_schemes(
     model = _get_embedding_model()
     collection = _get_collection()
 
-    documents = []
-    ids = []
-    metadatas = []
+    documents: list[str] = []
+    ids: list[str] = []
+    metadatas: list[dict[str, str]] = []
 
     for scheme in schemes:
         text = _scheme_to_text(scheme)
-
         chunks = _chunk_text(text)
 
         for index, chunk in enumerate(chunks):
             metadata = {
-                "source": _clean_text(
-                    scheme.get("source")
-                ) or "myScheme",
-                "url": _clean_text(
-                    scheme.get("url")
-                ),
-                "scheme_name": _clean_text(
-                    scheme.get("scheme_name")
-                ),
-                "state": _clean_text(
-                    scheme.get("state")
-                ),
-                "category": _clean_text(
-                    scheme.get("category")
-                ),
-                "fetched_at": _clean_text(
-                    scheme.get("fetched_at")
-                ),
+                "source": _clean_text(scheme.get("source")) or "myScheme",
+                "url": _clean_text(scheme.get("url")),
+                "scheme_name": _clean_text(scheme.get("scheme_name")),
+                "state": _clean_text(scheme.get("state")),
+                "category": _clean_text(scheme.get("category")),
+                "fetched_at": _clean_text(scheme.get("fetched_at")),
             }
-
             documents.append(chunk)
             ids.append(_make_id(scheme, index))
             metadatas.append(metadata)
@@ -172,32 +132,27 @@ def index_schemes(
     if not documents:
         return 0
 
-    embeddings = model.encode(
-        documents,
-        normalize_embeddings=True,
-    ).tolist()
-
+    embeddings = model.encode(documents, normalize_embeddings=True).tolist()
     collection.upsert(
         ids=ids,
         documents=documents,
         embeddings=embeddings,
         metadatas=metadatas,
     )
-
     return len(documents)
 
 
 def retrieve_schemes(
     query: str,
     top_k: int = 5,
+    allowed_urls: Optional[Iterable[str]] = None,
 ) -> list[dict[str, Any]]:
     """
-    Retrieve source-grounded scheme chunks.
-
-    Every result preserves the source metadata required by Phase 5.
+    Retrieve source-grounded scheme chunks from ChromaDB.
+    Caps n_results to collection size to avoid ChromaDB runtime errors,
+    and optionally scopes results to current session URLs.
     """
     query = _clean_text(query)
-
     if not query:
         return []
 
@@ -205,98 +160,61 @@ def retrieve_schemes(
         collection = _get_collection()
         model = _get_embedding_model()
 
-        if collection.count() == 0:
+        total_docs = collection.count()
+        if total_docs == 0:
             return []
 
-        query_embedding = model.encode(
-            [query],
-            normalize_embeddings=True,
-        ).tolist()
+        query_embedding = model.encode([query], normalize_embeddings=True).tolist()
+        url_filter = [_clean_text(u) for u in (allowed_urls or []) if _clean_text(u)]
 
-        result = collection.query(
-            query_embeddings=query_embedding,
-            n_results=max(1, top_k),
-            include=[
-                "documents",
-                "metadatas",
-                "distances",
-            ],
-        )
+        query_kwargs: dict[str, Any] = {
+            "query_embeddings": query_embedding,
+            "n_results": min(max(1, top_k), total_docs),
+            "include": ["documents", "metadatas", "distances"],
+        }
+        if url_filter:
+            query_kwargs["where"] = {"url": {"$in": url_filter}}
+
+        try:
+            result = collection.query(**query_kwargs)
+        except Exception:
+            # Fallback without where filter if Chroma version or count mismatch occurs
+            query_kwargs.pop("where", None)
+            result = collection.query(**query_kwargs)
 
         documents = result.get("documents", [[]])[0]
         metadatas = result.get("metadatas", [[]])[0]
         distances = result.get("distances", [[]])[0]
 
-        output = []
-
+        output: list[dict[str, Any]] = []
         for index, document in enumerate(documents):
-            metadata = (
-                metadatas[index]
-                if index < len(metadatas)
-                else {}
-            )
-
-            distance = (
-                distances[index]
-                if index < len(distances)
-                else None
-            )
-
+            metadata = metadatas[index] if index < len(metadatas) else {}
+            distance = distances[index] if index < len(distances) else None
             output.append(
                 {
                     "text": document,
-                    "source": metadata.get(
-                        "source",
-                        "myScheme",
-                    ),
+                    "source": metadata.get("source", "myScheme"),
                     "url": metadata.get("url", ""),
-                    "scheme_name": metadata.get(
-                        "scheme_name",
-                        "",
-                    ),
-                    "state": metadata.get(
-                        "state",
-                        "",
-                    ),
-                    "category": metadata.get(
-                        "category",
-                        "",
-                    ),
-                    "fetched_at": metadata.get(
-                        "fetched_at",
-                        "",
-                    ),
+                    "scheme_name": metadata.get("scheme_name", ""),
+                    "state": metadata.get("state", ""),
+                    "category": metadata.get("category", ""),
+                    "fetched_at": metadata.get("fetched_at", ""),
                     "distance": distance,
                 }
             )
-
         return output
 
     except Exception as exc:
-        print(f"[RAG] retrieval unavailable: {exc}")
+        logger.warning("RAG retrieval unavailable: %s", exc)
         return []
 
 
-def fetch_and_index_schemes(
-    profile: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """
-    Convenience function for Person 2:
-
-    profile
-      -> live myScheme
-      -> normalize
-      -> chunk
-      -> embeddings
-      -> ChromaDB
-    """
+def fetch_and_index_schemes(profile: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fetch live schemes for a profile and index them into ChromaDB."""
     from data.schemes import fetch_schemes
 
     schemes = fetch_schemes(profile)
-
     if not schemes:
         return []
-
     index_schemes(schemes)
-
     return schemes
