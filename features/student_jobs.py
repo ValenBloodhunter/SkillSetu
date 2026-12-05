@@ -1,83 +1,63 @@
 """
 SkillSetu - Student Jobs Experience
 
-Student-facing wrapper around the shared live job fetcher
-and matching engine.
-
-This module does not implement its own matching algorithm.
+Student-facing wrapper around the shared live job fetcher and matching engine.
+Properly normalizes dict or dataclass profiles, avoids the 1%-to-100% score
+conversion bug, and provides shared target-role & UI filtering helpers.
 """
 
-from typing import Any, Dict, List
+from __future__ import annotations
 
-from data.jobs import fetch_jobs
+import logging
+from typing import Any, Dict, List, Tuple
+
 from core.matching_engine import matching_engine
+from core.profile import normalize_profile
+from core.roles import normalize_text, title_matches_role
+from data.jobs import fetch_jobs
+
+logger = logging.getLogger(__name__)
 
 
-def get_student_jobs(profile) -> List[Dict[str, Any]]:
-    """
-    Fetch live jobs relevant to the student's profile.
-
-    Returns an empty list if the live provider fails.
-    """
-
+def get_student_jobs(profile: Any) -> List[Dict[str, Any]]:
+    """Fetch live jobs from the data source; returns [] on provider failure."""
     try:
         jobs = fetch_jobs(profile)
-
-        if not isinstance(jobs, list):
-            return []
-
-        return jobs
-
-    except Exception:
+        return jobs if isinstance(jobs, list) else []
+    except Exception as exc:
+        logger.warning("Failed to fetch student jobs: %s", exc)
         return []
 
 
 def match_student_jobs(
-    profile,
+    profile: Any,
     opportunities: List[Dict[str, Any]] | None = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Match jobs against the student's profile.
-
-    If opportunities are not supplied, live jobs are fetched automatically.
-
-    The actual scoring remains inside core.matching_engine.
-    """
-
+    """Rank opportunities against a student profile using core.matching_engine."""
     if opportunities is None:
         opportunities = get_student_jobs(profile)
-
     if not opportunities:
         return []
 
     try:
-        results = matching_engine(profile, opportunities)
-
-        if not isinstance(results, list):
-            return []
-
-        return results
-
-    except Exception:
+        normalized = normalize_profile(profile)
+        results = matching_engine(normalized, opportunities)
+        return results if isinstance(results, list) else []
+    except Exception as exc:
+        logger.warning("Student job matching failed: %s", exc)
         return []
 
 
 def format_job_result(result: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Convert a shared matching result into a student-friendly structure.
-    """
-
+    """Convert a shared matching result into a clean student-facing structure."""
     opportunity = result.get("opportunity", {})
-
     score = result.get("score", 0)
 
-    # The shared engine may return either a decimal score or percentage.
-    if isinstance(score, (int, float)):
-        match_percentage = (
-            round(score * 100)
-            if 0 <= score <= 1
-            else round(score)
-        )
+    # Only treat float values strictly in (0, 1) as decimal ratios; integers 0..100 are percentages.
+    if isinstance(score, float) and 0.0 < score < 1.0:
+        match_percentage = round(score * 100)
+    elif isinstance(score, (int, float)):
+        match_percentage = max(0, min(100, round(score)))
     else:
         match_percentage = 0
 
@@ -86,30 +66,25 @@ def format_job_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "company": opportunity.get("company", ""),
         "location": opportunity.get("location", ""),
         "remote": bool(opportunity.get("remote", False)),
+        "description": opportunity.get("description", ""),
+        "tags": opportunity.get("tags", []),
         "match_percentage": match_percentage,
+        "role_match": bool(result.get("role_match", False)),
         "matched_skills": result.get("matched_skills", []),
         "missing_skills": result.get("missing_skills", []),
         "reasons": result.get("reasons", []),
         "source": opportunity.get("source", ""),
+        "fetched_at": opportunity.get("fetched_at", ""),
         "url": opportunity.get("url", ""),
     }
 
 
-def get_student_job_results(profile) -> List[Dict[str, Any]]:
-    """
-    Complete student job flow:
-
-        Profile
-          ↓
-        Live jobs
-          ↓
-        Shared matching engine
-          ↓
-        Student-friendly results
-    """
-
-    matched_results = match_student_jobs(profile)
-
+def get_student_job_results(
+    profile: Any,
+    opportunities: List[Dict[str, Any]] | None = None,
+) -> List[Dict[str, Any]]:
+    """Run the complete student job discovery and matching flow."""
+    matched_results = match_student_jobs(profile, opportunities=opportunities)
     return [
         format_job_result(result)
         for result in matched_results
@@ -117,41 +92,57 @@ def get_student_job_results(profile) -> List[Dict[str, Any]]:
     ]
 
 
-# ---------------------------------------------------------------------------
-# Local Test
-# ---------------------------------------------------------------------------
+def filter_student_jobs(
+    jobs: List[Dict[str, Any]],
+    keyword: str = "",
+    minimum_score: int = 0,
+    work_mode: str = "All",
+) -> List[Dict[str, Any]]:
+    """Filter formatted student job results by keyword, minimum score, and work mode."""
+    norm_kw = normalize_text(keyword)
+    filtered: List[Dict[str, Any]] = []
 
-if __name__ == "__main__":
-    from core.profile import normalize_profile
+    for job in jobs or []:
+        if job.get("match_percentage", 0) < minimum_score:
+            continue
 
-    test_profile = normalize_profile(
-        {
-            "persona": "student",
-            "name": "Test Student",
-            "location": "Hyderabad",
-            "education": "B.Tech",
-            "skills": ["Python", "Excel"],
-            "target_role": "Data Analyst",
-            "experience": "Fresher",
-            "work_preference": "Any",
-            "language": "English",
-        }
-    )
+        if work_mode == "Remote" and not job.get("remote", False):
+            continue
+        if work_mode == "On-site" and job.get("remote", False):
+            continue
 
-    print("Student jobs module test")
-    print("------------------------")
+        if norm_kw:
+            searchable = normalize_text(
+                " ".join(
+                    [
+                        job.get("title", ""),
+                        job.get("company", ""),
+                        job.get("location", ""),
+                        " ".join(job.get("tags", []) or []),
+                        " ".join(job.get("matched_skills", []) or []),
+                    ]
+                )
+            )
+            if norm_kw not in searchable:
+                continue
 
-    jobs = get_student_jobs(test_profile)
+        filtered.append(job)
 
-    print(f"Live relevant jobs fetched: {len(jobs)}")
+    return filtered
 
-    results = get_student_job_results(test_profile)
 
-    print(f"Matched results: {len(results)}")
+def split_target_role_jobs(
+    jobs: List[Dict[str, Any]],
+    target_role: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Separate direct target-role title matches from exploratory live listings."""
+    target_jobs: List[Dict[str, Any]] = []
+    other_jobs: List[Dict[str, Any]] = []
 
-    if results:
-        print("First result:")
-        print(results[0])
-    else:
-        print("No matching live jobs returned.")
-        print("This is an acceptable result if the live provider has no relevant jobs or is unavailable.")
+    for job in jobs or []:
+        if title_matches_role(job.get("title", ""), target_role):
+            target_jobs.append(job)
+        else:
+            other_jobs.append(job)
+
+    return target_jobs, other_jobs
